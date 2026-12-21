@@ -25,17 +25,18 @@ fn show_spec() -> Command {
 fn app() -> App {
     App::new("t", "a test app", "0.0.1")
         .add(show_spec(), |a| {
-            if a.arg("name") == "bad" {
+            let name = a.arg("name")?;
+            if name == "bad" {
                 return Err(AxiError::validation("bad name"));
             }
-            if a.arg("name") == "gone" {
+            if name == "gone" {
                 return Err(AxiError::not_found("no thing gone"));
             }
-            Ok(json!({"name": a.arg("name")}))
+            Ok(json!({"name": name}))
         })
         .add(add_spec(), |a| {
             Ok(json!({
-                "name": a.arg("name"), "note": a.get("note"), "kind": a.arg("kind"),
+                "name": a.arg("name")?, "note": a.get("note"), "kind": a.arg("kind")?,
                 "tags": a.all("tag"), "by": a.get("by"), "force": a.on("force"),
             }))
         })
@@ -49,8 +50,12 @@ fn app() -> App {
         .command("raw", "raw args", |args| Ok(json!({"raw": args})))
 }
 
+fn argv(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
 fn run(args: &[&str]) -> axi::cli::Outcome {
-    app().execute(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    app().execute(&argv(args))
 }
 
 #[test]
@@ -271,4 +276,204 @@ fn when_parse_called_directly_then_same_errors_without_app() {
     // Assert
     assert_eq!(err.code, axi::ErrorCode::Validation);
     assert!(err.message.contains("<name>"), "{}", err.message);
+}
+
+// Review of 21 Dec 2026: help routing, `--=`, declaration checks, `Args::arg`.
+
+#[test]
+fn when_raw_command_help_then_summary_only_with_no_usage_line() {
+    // Act
+    let out = run(&["raw", "--help"]);
+
+    // Assert
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("t raw — raw args"), "{}", out.stdout);
+    assert!(
+        !out.stdout.contains("Usage:"),
+        "a raw command's arguments are unknown, so no usage line: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn when_help_word_follows_double_dash_then_it_is_a_positional() {
+    // Act
+    let long = run(&["say", "--", "--help"]);
+    let short = run(&["say", "--", "-h"]);
+    let version = run(&["say", "--", "-v"]);
+
+    // Assert
+    for (out, word) in [(&long, "--help"), (&short, "-h"), (&version, "-v")] {
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.contains(&format!("words[1]: \"{word}\"")),
+            "{word} should reach the handler: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn when_help_word_is_a_flags_value_then_it_is_the_value() {
+    // Act
+    let long = run(&["add", "x", "--kind", "--help"]);
+    let short = run(&["add", "x", "--kind", "-h"]);
+
+    // Assert
+    for (out, word) in [(&long, "--help"), (&short, "-h")] {
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.contains(&format!("kind: \"{word}\"")),
+            "{word} should be --kind's value: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn when_help_is_a_switch_neighbour_then_it_is_still_help() {
+    // `--force` takes no value, so the `--help` after it asks for help.
+    let out = run(&["add", "x", "--force", "--help"]);
+
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("Usage: t add"), "{}", out.stdout);
+}
+
+fn global_app() -> axi::App {
+    app().global_flag("db", "path", "the store file")
+}
+
+#[test]
+fn when_global_flag_precedes_command_help_then_prints_that_commands_block() {
+    // Act
+    let out = global_app().execute(&argv(&["--db", "p", "show", "--help"]));
+    let inline = global_app().execute(&argv(&["--db=p", "show", "--help"]));
+
+    // Assert
+    for out in [&out, &inline] {
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(out.stdout.contains("Usage: t show <name>"), "{}", out.stdout);
+    }
+}
+
+#[test]
+fn when_global_flag_precedes_command_then_command_runs_and_reads_it() {
+    // Arrange
+    let app = global_app().add(Command::new("where", "where the store is"), |a| {
+        Ok(json!({"db": a.get("db")}))
+    });
+
+    // Act
+    let shown = app.execute(&argv(&["--db", "p", "show", "ada"]));
+    let read = app.execute(&argv(&["--db", "p", "where"]));
+    let raw = app.execute(&argv(&["--db", "p", "raw", "x"]));
+
+    // Assert
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    assert!(shown.stdout.contains("name: ada"), "{}", shown.stdout);
+    assert_eq!(read.code, 0, "{}", read.stderr);
+    assert!(read.stdout.contains("db: p"), "{}", read.stdout);
+    assert_eq!(raw.code, 0, "{}", raw.stderr);
+    assert!(
+        raw.stdout.contains("raw[3]: \"--db\",p,x"),
+        "a raw command still gets every word but its name: {}",
+        raw.stdout
+    );
+}
+
+#[test]
+fn when_global_flag_declared_then_index_lists_it() {
+    // Act
+    let out = global_app().execute(&argv(&["--help"]));
+
+    // Assert
+    assert_eq!(out.code, 0);
+    assert!(out.stdout.contains("--db <path>"), "{}", out.stdout);
+    assert!(out.stdout.contains("the store file"), "{}", out.stdout);
+}
+
+#[test]
+fn when_flag_name_is_empty_then_clear_validation_error() {
+    // Act
+    let out = run(&["add", "ada", "--kind", "x", "--=y"]);
+
+    // Assert
+    assert_eq!(out.code, 2);
+    let e = &out.stderr;
+    assert!(!e.contains("unknown flag --"), "{e}");
+    assert!(e.contains("`--=y` names no flag"), "{e}");
+}
+
+#[test]
+#[should_panic(expected = "optional <a> before required <b>")]
+fn when_optional_positional_precedes_required_then_declaration_panics() {
+    Command::new("c", "c").optional("a", "a").arg("b", "b");
+}
+
+#[test]
+#[should_panic(expected = "<b> after the rest positional <a>")]
+fn when_positional_follows_rest_then_declaration_panics() {
+    Command::new("c", "c").rest("a", "a").optional("b", "b");
+}
+
+#[test]
+#[should_panic(expected = "rest <b> after optional <a>")]
+fn when_rest_follows_optional_then_declaration_panics() {
+    Command::new("c", "c").optional("a", "a").rest("b", "b");
+}
+
+#[test]
+#[should_panic(expected = "declares `a` twice")]
+fn when_positional_name_repeats_then_declaration_panics() {
+    Command::new("c", "c").arg("a", "a").arg("a", "again");
+}
+
+#[test]
+#[should_panic(expected = "declares `f` twice")]
+fn when_flag_name_repeats_then_declaration_panics() {
+    Command::new("c", "c").flag("f", "v", "f").switch("f", "again");
+}
+
+#[test]
+#[should_panic(expected = "declares `a` twice")]
+fn when_positional_and_flag_share_a_name_then_declaration_panics() {
+    Command::new("c", "c").arg("a", "a").flag("a", "v", "a flag");
+}
+
+#[test]
+#[should_panic(expected = "names no flag")]
+fn when_flag_name_is_empty_or_dashed_then_declaration_panics() {
+    Command::new("c", "c").flag("--f", "v", "dashed");
+}
+
+#[test]
+fn when_arg_reads_an_absent_optional_then_validation_error_not_a_panic() {
+    // Arrange
+    let app = App::new("t", "a test app", "0.0.1").add(
+        Command::new("opt", "one optional").arg("a", "a").optional("b", "b"),
+        |a| Ok(json!({"b": a.arg("b")?})),
+    );
+
+    // Act
+    let out = app.execute(&argv(&["opt", "x"]));
+
+    // Assert
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert!(out.stderr.contains("missing <b>"), "{}", out.stderr);
+    assert!(out.stderr.contains("usage: "), "{}", out.stderr);
+}
+
+#[test]
+fn when_arg_reads_an_undeclared_name_then_server_error_not_a_panic() {
+    // Arrange
+    let spec = Command::new("opt", "one optional").arg("a", "a");
+    let args = spec.parse(&argv(&["x"])).expect("parses");
+
+    // Act
+    let err = args.arg("nope").expect_err("nope was never declared");
+
+    // Assert
+    assert_eq!(err.code, axi::ErrorCode::Server);
+    assert!(err.message.contains("nope"), "{}", err.message);
+    assert_eq!(args.arg("a").expect("declared and given"), "x");
 }

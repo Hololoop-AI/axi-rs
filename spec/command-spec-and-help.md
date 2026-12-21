@@ -1,5 +1,5 @@
 # Command spec, per-command help, usage-carrying errors, did-you-mean
-status: built
+status: in-progress
 
 Each command declares its arguments once. That declaration drives three
 things: `x cmd --help` prints that command's block, the library parses the
@@ -29,6 +29,13 @@ agreed on that page).
 - `.alias(name)`: a hidden alias for the command; it dispatches, it is not
   listed in any help.
 
+Declarations are checked as they are built; a mistake is a programmer
+error and panics with a message naming the command: a name declared twice
+(positionals and flags share one namespace); a flag name that is empty,
+starts with `-` or holds `=`; a required positional after an optional or
+rest one; a rest positional after an optional one; anything after the rest
+positional.
+
 `App::add(command, handler)` registers it; the handler receives parsed
 `axi::Args` instead of raw strings. `App::command(name, summary, handler)`
 (raw args) stays for callers that parse their own.
@@ -42,12 +49,16 @@ can parse in-process without the App):
   word starting with `-`.
 - `--` ends flags: every later word is positional.
 - A word that is not `--…` is positional (`-` included).
-- Refused, all VALIDATION_ERROR: an unknown flag; a flag with no value; a
+- Refused, all VALIDATION_ERROR: a word `--=…` (``` `--=x` names no flag ```,
+  with a suggestion to put `--` before a literal); an unknown flag; a flag with no value; a
   once-only flag given twice; a value given to a switch with `=`; a missing
   required positional or required flag; an extra positional.
 
-`Args`: `arg(name) -> &str` (a required positional or required flag; panics
-only if the name was never declared so, a programmer error), `get(name) ->
+`Args`: `arg(name) -> Result<&str, AxiError>` (a required positional or
+required flag, always `Ok` after a successful parse; a declared name that
+was not given is a VALIDATION_ERROR `missing <name>` / `--f <v> is
+required`, which the App gives the usage line; a name never declared is a
+SERVER_ERROR; it never panics), `get(name) ->
 Option<&str>` (default applied), `all(name) -> Vec<&str>` (repeated flag or
 rest), `on(name) -> bool` (switch).
 
@@ -56,11 +67,16 @@ rest), `on(name) -> bool` (switch).
 - `x --help` (and `-h`) stays the slim index: name, description, each
   command's summary. Aliases are not listed. Byte-for-byte as before for the
   same summaries.
-- `x cmd --help` for a known command (or alias) prints that command's block:
+- `x cmd --help` for a known command (or alias) prints that command's block
+  (global flags and their values before `cmd` are skipped when finding it):
   `<bin> <cmd> — <summary>`, `Usage: <bin> <cmd> <usage>`, then `Arguments:`,
   `Flags:` (value placeholder, help, `(default: …)`, `(repeatable)`,
   `(required)`), and `Examples:`. A command registered raw prints its summary
-  only.
+  only (`<bin> <cmd> — <summary>`, no usage line: its arguments are unknown).
+- `--help`/`-h` (and `--version`/`-v`/`-V`) count only where a flag can
+  stand: not after `--`, and not as the value of a flag that takes one (a
+  global flag, or the command's own flag when it has a spec). So
+  `t say -- --help` and `t add x --kind --help` pass the word through.
 - `x nope --help` (unknown command) prints the index, as before.
 
 The usage line: required positionals `<name>`, optional `[<name>]`, rest
@@ -131,14 +147,45 @@ An app `t` with:
   `Command::parse` on the `show` spec with `[]` is a validation error naming
   `<name>`.
 
+Added after the review of 21 Dec 2026:
+
+- `when_raw_command_help_then_summary_only_with_no_usage_line`:
+  `t raw --help` prints `t raw — raw args`, no `Usage:`.
+- `when_help_word_follows_double_dash_then_it_is_a_positional`:
+  `t say -- --help` (and `-h`, `-v`) passes the word to the handler.
+- `when_help_word_is_a_flags_value_then_it_is_the_value`:
+  `t add x --kind --help` (and `-h`) gives `kind` that word.
+- `when_help_is_a_switch_neighbour_then_it_is_still_help`:
+  `t add x --force --help` prints add's block.
+- `when_global_flag_precedes_command_help_then_prints_that_commands_block`:
+  with global `--db <path>`, `t --db p show --help` and `t --db=p show --help`
+  print show's block.
+- `when_global_flag_precedes_command_then_command_runs_and_reads_it`:
+  `t --db p show ada` runs show; a spec handler reads `db` with `get`; a raw
+  command gets `--db p x`.
+- `when_global_flag_declared_then_index_lists_it`.
+- `when_flag_name_is_empty_then_clear_validation_error`: `--=y` names no flag.
+- Declaration panics: optional before required, anything after rest, rest
+  after optional, a positional or flag name twice, a positional and a flag
+  sharing a name, a dashed flag name.
+- `when_arg_reads_an_absent_optional_then_validation_error_not_a_panic`:
+  `arg("b")?` on an absent optional exits 2 with `missing <b>` and the usage.
+- `when_arg_reads_an_undeclared_name_then_server_error_not_a_panic`.
+
 Unit tests in `src/`: Levenshtein distance and the "close" rule.
 
 ## Notes
 
 - Help text stays plain text, as the index already is; results and errors
   stay TOON.
-- Global flags (qadre's `--db`) are stripped by the caller before dispatch, so
-  they do not appear in per-command help. Worth a later slice.
+- Global flags: `App::global_flag(name, value, help)` declares a
+  `--name <value>` that may come before the command word. The App skips it
+  and its value when finding the command; the index lists it under
+  `Global flags:` (only when one is declared, so the index is otherwise
+  unchanged). A spec command's handler reads it with `Args::get` (taken out
+  of the words before parsing, unless the command declares a flag of that
+  name itself); a raw command still gets every word but its name. Callers
+  that strip their own (qadre's `--db`) can keep doing so.
 - Short flags (`-x`) are not supported; `-h`/`-v` are handled by the App.
 
 ## Tests
@@ -150,3 +197,6 @@ unchanged.
 ## Changes
 
 - 2026-12-20: created and built (gaps 1 to 4 of the research page of 20 Dec).
+- 2026-12-21: review fixes: raw command help is its summary only; help and
+  version words are found only where a flag can stand; global flags;
+  `--=x`; declaration checks; `Args::arg` returns a `Result`.
