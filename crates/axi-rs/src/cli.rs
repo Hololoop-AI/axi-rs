@@ -212,9 +212,7 @@ impl App {
     }
 
     fn lookup(&self, name: &str) -> Option<&Entry> {
-        self.commands
-            .iter()
-            .find(|c| c.spec.name == name || c.spec.aliases.iter().any(|a| a == name))
+        self.commands.iter().find(|c| c.spec.answers_to(name))
     }
 
     /// The slim `--help` index: name, description, and each command's summary.

@@ -157,6 +157,16 @@ impl Command {
         self
     }
 
+    /// The command's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether `word` names this command: its name or a hidden alias.
+    pub fn answers_to(&self, word: &str) -> bool {
+        self.name == word || self.aliases.iter().any(|a| a == word)
+    }
+
     /// The arguments part of the usage line, without the binary and name.
     pub fn usage(&self) -> String {
         let pos = self.positionals.iter().map(|p| match p.arity {
@@ -476,6 +486,13 @@ mod tests {
         assert!(is_close("verison", "version"));
         assert!(is_close("prof", "profiles"), "a prefix is close");
         assert!(!is_close("show", "list"));
+    }
+
+    #[test]
+    fn a_command_answers_to_its_name_and_aliases() {
+        let c = Command::new("nodes", "list").alias("ls");
+        assert!(c.answers_to("nodes") && c.answers_to("ls") && !c.answers_to("node"));
+        assert_eq!(c.name(), "nodes");
     }
 
     #[test]
