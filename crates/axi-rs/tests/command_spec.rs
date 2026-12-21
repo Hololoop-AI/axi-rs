@@ -231,7 +231,7 @@ fn when_unknown_command_is_close_then_did_you_mean_and_command_list() {
     // Assert
     assert_eq!(out.code, 3);
     let e = &out.stderr;
-    assert!(e.contains("unknown command: shwo"), "{e}");
+    assert!(e.contains("Unknown command: shwo"), "{e}");
     assert!(e.contains("Did you mean `t show`?"), "{e}");
     assert!(e.contains("Commands: show, add, say, list, raw"), "{e}");
     assert!(e.contains("--help"), "{e}");

@@ -79,7 +79,7 @@ The usage line: required positionals `<name>`, optional `[<name>]`, rest
 - Unknown flag: message `unknown flag --x for <cmd>`; a suggestion
   ``Did you mean `--y`?`` when one is close; then either the command's flags
   (``<cmd> takes: --a <v>, --b``) or `<cmd> takes no flags`.
-- Unknown command: NOT_FOUND, exit 3, message `unknown command: <name>`; a
+- Unknown command: NOT_FOUND, exit 3, message `Unknown command: <name>` (the wording it had before); a
   suggestion ``Did you mean `<bin> <cmd>`?`` when one is close (aliases count,
   the canonical name is suggested); then ``Commands: a, b, c``; then
   ``Run `<bin> --help` for what each does``.
