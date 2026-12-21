@@ -14,6 +14,9 @@ pub enum ErrorCode {
 pub struct AxiError {
     pub message: String,
     pub code: ErrorCode,
+    /// The failing command's usage line, set on a validation error by the
+    /// command's spec (`spec/command-spec-and-help.md`).
+    pub usage: Option<String>,
     pub suggestions: Vec<String>,
 }
 
@@ -22,6 +25,7 @@ impl AxiError {
         AxiError {
             message: message.into(),
             code,
+            usage: None,
             suggestions: Vec::new(),
         }
     }
@@ -46,11 +50,12 @@ impl AxiError {
 
     /// The TOON-serializable shape emitted to stderr on failure.
     pub fn to_value(&self) -> Value {
-        json!({
-            "error": self.message,
-            "code": code_name(self.code),
-            "suggestions": self.suggestions,
-        })
+        let mut v = json!({"error": self.message, "code": code_name(self.code)});
+        if let Some(usage) = &self.usage {
+            v["usage"] = json!(usage);
+        }
+        v["suggestions"] = json!(self.suggestions);
+        v
     }
 }
 

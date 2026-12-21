@@ -9,10 +9,12 @@
 //! the AXI convention (originally `axi-sdk-js` by Kun Chen); we keep the protocol
 //! and drop the JS dependency and its self-update command.
 
+pub mod args;
 pub mod cli;
 pub mod error;
 pub mod hooks;
 pub mod toon;
 
+pub use args::{Args, Command};
 pub use cli::App;
 pub use error::{exit_code_for, AxiError, ErrorCode};

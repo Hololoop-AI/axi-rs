@@ -11,3 +11,4 @@ separate repo that consumes it.
 | Spec | Status | What it proves |
 |---|---|---|
 | [axi-protocol-prototype](axi-protocol-prototype.md) | built | TOON v4.1 conformance + CLI dispatch/help + opt-in hook installer |
+| [command-spec-and-help](command-spec-and-help.md) | built | per-command spec and help, usage-carrying errors, did-you-mean, hidden aliases |

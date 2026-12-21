@@ -14,6 +14,7 @@
 
 use serde_json::Value;
 
+use crate::args::{closest, Args, Command};
 use crate::error::{exit_code_for, AxiError};
 use crate::toon;
 
@@ -21,12 +22,22 @@ use crate::toon;
 /// value to encode or a structured error.
 pub type CommandFn = Box<dyn Fn(&[String]) -> Result<Value, AxiError>>;
 
-/// A registered command: name, one-line summary (shown in the slim `--help`
-/// index), and its handler.
-struct Command {
-    name: String,
-    summary: String,
-    handler: CommandFn,
+/// A handler for a command with a declared spec: receives the parsed args.
+pub type SpecFn = Box<dyn Fn(&Args) -> Result<Value, AxiError>>;
+
+/// How a registered command takes its arguments.
+enum Handler {
+    /// Raw words; the handler parses its own.
+    Raw(CommandFn),
+    /// Parsed against the declared spec first.
+    Spec(SpecFn),
+}
+
+/// A registered command: its spec (name, one-line summary for the slim
+/// `--help` index, arguments) and its handler.
+struct Entry {
+    spec: Command,
+    handler: Handler,
 }
 
 /// The computed result of an invocation: what would go to stdout, to stderr, and
@@ -64,13 +75,14 @@ pub struct App {
     pub description: String,
     pub version: String,
     home: Box<dyn Fn() -> Value>,
-    commands: Vec<Command>,
+    commands: Vec<Entry>,
 }
 
 /// What a parsed invocation resolves to, before any handler runs.
 enum Dispatch<'a> {
     Version,
     Help,
+    CommandHelp(&'a Entry),
     Home,
     Command(&'a str, Vec<String>),
 }
@@ -103,10 +115,24 @@ impl App {
         summary: impl Into<String>,
         f: impl Fn(&[String]) -> Result<Value, AxiError> + 'static,
     ) -> Self {
-        self.commands.push(Command {
-            name: name.into(),
-            summary: summary.into(),
-            handler: Box::new(f),
+        self.commands.push(Entry {
+            spec: Command::new(name, summary),
+            handler: Handler::Raw(Box::new(f)),
+        });
+        self
+    }
+
+    /// Register a command with a declared spec: `<bin> <cmd> --help` prints
+    /// its block, its arguments are parsed before `f` runs, and a validation
+    /// error carries its usage line (`spec/command-spec-and-help.md`).
+    pub fn add(
+        mut self,
+        spec: Command,
+        f: impl Fn(&Args) -> Result<Value, AxiError> + 'static,
+    ) -> Self {
+        self.commands.push(Entry {
+            spec,
+            handler: Handler::Spec(Box::new(f)),
         });
         self
     }
@@ -125,19 +151,51 @@ impl App {
         match self.parse(argv) {
             Dispatch::Version => Outcome::ok(format!("{} {}", self.name, self.version)),
             Dispatch::Help => Outcome::ok(self.help_text()),
+            Dispatch::CommandHelp(entry) => Outcome::ok(entry.spec.help(&self.name)),
             Dispatch::Home => Outcome::ok(encode_value(&(self.home)())),
             Dispatch::Command(name, rest) => match self.lookup(name) {
-                Some(cmd) => match (cmd.handler)(&rest) {
+                Some(entry) => match self.call(entry, &rest) {
                     Ok(value) => Outcome::ok(encode_value(&value)),
                     Err(err) => Outcome::err(err),
                 },
-                None => {
-                    let err = AxiError::not_found(format!("Unknown command: {name}"))
-                        .suggest(format!("Run `{} --help` for available commands", self.name));
-                    Outcome::err(err)
-                }
+                None => Outcome::err(self.unknown_command(name)),
             },
         }
+    }
+
+    /// Run one entry's handler: parse first when it has a spec, and give a
+    /// validation error the command's usage line.
+    fn call(&self, entry: &Entry, rest: &[String]) -> Result<Value, AxiError> {
+        match &entry.handler {
+            Handler::Raw(f) => f(rest),
+            Handler::Spec(f) => entry
+                .spec
+                .parse(rest)
+                .and_then(|args| f(&args))
+                .map_err(|e| entry.spec.explain(&self.name, e)),
+        }
+    }
+
+    /// NOT_FOUND for an unknown command: what is close, then every command.
+    fn unknown_command(&self, name: &str) -> AxiError {
+        let names = self
+            .commands
+            .iter()
+            .flat_map(|c| std::iter::once(&c.spec.name).chain(&c.spec.aliases));
+        let mut err = AxiError::not_found(format!("unknown command: {name}"));
+        let mut offered: Vec<&str> = Vec::new();
+        for near in closest(name, names.map(String::as_str)) {
+            let canonical = self.lookup(near).map_or(near, |e| e.spec.name.as_str());
+            if !offered.contains(&canonical) {
+                offered.push(canonical);
+                err = err.suggest(format!("Did you mean `{} {canonical}`?", self.name));
+            }
+        }
+        if !self.commands.is_empty() {
+            let all: Vec<&str> = self.commands.iter().map(|c| c.spec.name.as_str()).collect();
+            err = err.suggest(format!("Commands: {}", all.join(", ")));
+        }
+        err.suggest(format!("Run `{} --help` for what each does", self.name))
     }
 
     /// Run against argv (excluding the binary name); prints the outcome and
@@ -153,8 +211,10 @@ impl App {
         outcome.code
     }
 
-    fn lookup(&self, name: &str) -> Option<&Command> {
-        self.commands.iter().find(|c| c.name == name)
+    fn lookup(&self, name: &str) -> Option<&Entry> {
+        self.commands
+            .iter()
+            .find(|c| c.spec.name == name || c.spec.aliases.iter().any(|a| a == name))
     }
 
     /// The slim `--help` index: name, description, and each command's summary.
@@ -168,21 +228,21 @@ impl App {
         let width = self
             .commands
             .iter()
-            .map(|c| c.name.len())
+            .map(|c| c.spec.name.len())
             .max()
             .unwrap_or(0);
         for cmd in &self.commands {
             out.push_str(&format!(
                 "  {:width$}  {}\n",
-                cmd.name,
-                cmd.summary,
+                cmd.spec.name,
+                cmd.spec.summary,
                 width = width
             ));
         }
         out
     }
 
-    fn parse<'a>(&self, argv: &'a [String]) -> Dispatch<'a> {
+    fn parse<'a>(&'a self, argv: &'a [String]) -> Dispatch<'a> {
         // Flags short-circuit before any command runs: version, then help.
         if argv
             .iter()
@@ -191,7 +251,12 @@ impl App {
             return Dispatch::Version;
         }
         if argv.iter().any(|a| a == "--help" || a == "-h") {
-            return Dispatch::Help;
+            // `<bin> <cmd> --help` is that command's block; otherwise the index.
+            let first = argv.iter().find(|a| !a.starts_with('-'));
+            return match first.and_then(|name| self.lookup(name)) {
+                Some(entry) => Dispatch::CommandHelp(entry),
+                None => Dispatch::Help,
+            };
         }
         // First non-flag token is the command; everything else (flags and later
         // positionals) passes through to the handler.
@@ -223,7 +288,9 @@ mod tests {
     fn app() -> App {
         App::new("axi", "test app", "0.0.1")
             .home(|| json!({"ready": true}))
-            .command("echo", "echo the args back", |args| Ok(json!({"args": args})))
+            .command("echo", "echo the args back", |args| {
+                Ok(json!({"args": args}))
+            })
     }
 
     #[test]
@@ -248,7 +315,11 @@ mod tests {
     #[test]
     fn command_first_with_passthrough_args() {
         let a = app();
-        let argv = vec!["echo".to_string(), "hello".to_string(), "--loud".to_string()];
+        let argv = vec![
+            "echo".to_string(),
+            "hello".to_string(),
+            "--loud".to_string(),
+        ];
         match a.parse(&argv) {
             Dispatch::Command(name, rest) => {
                 assert_eq!(name, "echo");
