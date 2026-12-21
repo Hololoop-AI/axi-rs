@@ -1,5 +1,5 @@
 # Command spec, per-command help, usage-carrying errors, did-you-mean
-status: in-progress
+status: built
 
 Each command declares its arguments once. That declaration drives three
 things: `x cmd --help` prints that command's block, the library parses the

@@ -14,7 +14,7 @@
 
 use serde_json::Value;
 
-use crate::args::{closest, Args, Command};
+use crate::args::{closest, push_rows, Args, Command};
 use crate::error::{exit_code_for, AxiError};
 use crate::toon;
 
@@ -69,6 +69,13 @@ impl Outcome {
     }
 }
 
+/// A `--name <value>` that may come before the command word.
+struct GlobalFlag {
+    name: String,
+    value: String,
+    help: String,
+}
+
 /// One agent-facing CLI built on the AXI protocol.
 pub struct App {
     pub name: String,
@@ -76,6 +83,16 @@ pub struct App {
     pub version: String,
     home: Box<dyn Fn() -> Value>,
     commands: Vec<Entry>,
+    globals: Vec<GlobalFlag>,
+}
+
+/// The words that ask for help or the version, wherever a flag can stand.
+fn is_help(word: &str) -> bool {
+    word == "--help" || word == "-h"
+}
+
+fn is_version(word: &str) -> bool {
+    word == "--version" || word == "-v" || word == "-V"
 }
 
 /// What a parsed invocation resolves to, before any handler runs.
@@ -99,6 +116,7 @@ impl App {
             version: version.into(),
             home: Box::new(|| Value::Null),
             commands: Vec::new(),
+            globals: Vec::new(),
         }
     }
 
@@ -137,6 +155,23 @@ impl App {
         self
     }
 
+    /// Declare a global `--name <value>`: it may come before the command
+    /// word (the App skips it and its value when finding the command), the
+    /// index lists it, and a spec command's handler reads it with
+    /// [`Args::get`]. A raw command still gets every word but its name.
+    pub fn global_flag(mut self, name: &str, value: &str, help: &str) -> Self {
+        self.globals.push(GlobalFlag {
+            name: name.into(),
+            value: value.into(),
+            help: help.into(),
+        });
+        self
+    }
+
+    fn is_global(&self, name: &str) -> bool {
+        self.globals.iter().any(|g| g.name == name)
+    }
+
     /// Register the opt-in `setup hooks` command wired to the hook installer.
     pub fn setup_hooks(self) -> Self {
         self.command(
@@ -151,7 +186,10 @@ impl App {
         match self.parse(argv) {
             Dispatch::Version => Outcome::ok(format!("{} {}", self.name, self.version)),
             Dispatch::Help => Outcome::ok(self.help_text()),
-            Dispatch::CommandHelp(entry) => Outcome::ok(entry.spec.help(&self.name)),
+            Dispatch::CommandHelp(entry) => Outcome::ok(match entry.handler {
+                Handler::Raw(_) => entry.spec.summary_help(&self.name),
+                Handler::Spec(_) => entry.spec.help(&self.name),
+            }),
             Dispatch::Home => Outcome::ok(encode_value(&(self.home)())),
             Dispatch::Command(name, rest) => match self.lookup(name) {
                 Some(entry) => match self.call(entry, &rest) {
@@ -168,12 +206,59 @@ impl App {
     fn call(&self, entry: &Entry, rest: &[String]) -> Result<Value, AxiError> {
         match &entry.handler {
             Handler::Raw(f) => f(rest),
-            Handler::Spec(f) => entry
-                .spec
-                .parse(rest)
+            Handler::Spec(f) => self
+                .take_globals(&entry.spec, rest)
+                .and_then(|(globals, words)| {
+                    let mut args = entry.spec.parse(&words)?;
+                    for (name, value) in globals {
+                        args.push_global(name, value);
+                    }
+                    Ok(args)
+                })
                 .and_then(|args| f(&args))
                 .map_err(|e| entry.spec.explain(&self.name, e)),
         }
+    }
+
+    /// Take the global flags (those `spec` does not declare itself) out of
+    /// a spec command's words, up to `--`: the values, and the words left.
+    fn take_globals<'a>(
+        &'a self,
+        spec: &Command,
+        rest: &[String],
+    ) -> Result<(Vec<(&'a str, String)>, Vec<String>), AxiError> {
+        let mut globals = Vec::new();
+        let mut words = Vec::new();
+        let mut it = rest.iter();
+        while let Some(word) = it.next() {
+            if word == "--" {
+                words.push(word.clone());
+                words.extend(it.by_ref().cloned());
+                break;
+            }
+            let body = word.strip_prefix("--").unwrap_or("");
+            let (name, inline) = match body.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (body, None),
+            };
+            let global = self
+                .globals
+                .iter()
+                .find(|g| g.name == name && spec.flag_takes_value(name).is_none());
+            let Some(global) = global else {
+                words.push(word.clone());
+                continue;
+            };
+            let value = match inline {
+                Some(v) => v,
+                None => it.next().cloned().ok_or_else(|| {
+                    let label = format!("--{} <{}>", global.name, global.value);
+                    AxiError::validation(format!("{label} needs a value"))
+                })?,
+            };
+            globals.push((global.name.as_str(), value));
+        }
+        Ok((globals, words))
     }
 
     /// NOT_FOUND for an unknown command: what is close, then every command.
@@ -215,50 +300,99 @@ impl App {
         self.commands.iter().find(|c| c.spec.answers_to(name))
     }
 
-    /// The slim `--help` index: name, description, and each command's summary.
-    /// Deliberately excludes the fat ambient/home payload.
+    /// The slim `--help` index: name, description, each command's summary,
+    /// then the global flags when any are declared. Deliberately excludes
+    /// the fat ambient/home payload.
     fn help_text(&self) -> String {
         let mut out = format!("{} — {}\n", self.name, self.description);
-        if self.commands.is_empty() {
-            return out;
-        }
-        out.push_str("\nCommands:\n");
-        let width = self
+        let commands: Vec<(String, &str)> = self
             .commands
             .iter()
-            .map(|c| c.spec.name.len())
-            .max()
-            .unwrap_or(0);
-        for cmd in &self.commands {
-            out.push_str(&format!(
-                "  {:width$}  {}\n",
-                cmd.spec.name,
-                cmd.spec.summary,
-                width = width
-            ));
+            .map(|c| (c.spec.name.clone(), c.spec.summary.as_str()))
+            .collect();
+        push_rows(&mut out, "Commands", &commands);
+        let globals: Vec<(String, &str)> = self
+            .globals
+            .iter()
+            .map(|g| (format!("--{} <{}>", g.name, g.value), g.help.as_str()))
+            .collect();
+        push_rows(&mut out, "Global flags", &globals);
+        out
+    }
+
+    /// The index of the command word: the first word that is not a flag,
+    /// skipping each global flag's value.
+    fn command_word(&self, argv: &[String]) -> Option<usize> {
+        let mut i = 0;
+        while i < argv.len() {
+            let word = &argv[i];
+            if !word.starts_with('-') {
+                return Some(i);
+            }
+            if word.strip_prefix("--").is_some_and(|name| self.is_global(name)) {
+                i += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The words standing where a flag can: up to `--`, and not the value
+    /// of a flag that takes one (a global flag anywhere, or after the
+    /// command word, a flag the command's spec declares with a value).
+    fn flag_words<'a>(
+        &self,
+        argv: &'a [String],
+        command: Option<(usize, &Entry)>,
+    ) -> Vec<&'a str> {
+        let spec = command.and_then(|(_, e)| match e.handler {
+            Handler::Spec(_) => Some(&e.spec),
+            Handler::Raw(_) => None,
+        });
+        let takes_value = |i: usize, name: &str| match (command, spec) {
+            (Some((at, _)), Some(spec)) if i > at => spec
+                .flag_takes_value(name)
+                .unwrap_or_else(|| self.is_global(name)),
+            _ => self.is_global(name),
+        };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < argv.len() {
+            let word = argv[i].as_str();
+            if word == "--" {
+                break;
+            }
+            if command.is_some_and(|(at, _)| at == i) || !word.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            out.push(word);
+            if word.strip_prefix("--").is_some_and(|name| takes_value(i, name)) {
+                i += 1;
+            }
+            i += 1;
         }
         out
     }
 
     fn parse<'a>(&'a self, argv: &'a [String]) -> Dispatch<'a> {
+        // The first word that is not a flag (nor a global flag's value) is
+        // the command; everything else passes through to the handler.
+        let at = self.command_word(argv);
+        let entry = at.and_then(|i| self.lookup(&argv[i]));
         // Flags short-circuit before any command runs: version, then help.
-        if argv
-            .iter()
-            .any(|a| a == "--version" || a == "-v" || a == "-V")
-        {
+        let flags = self.flag_words(argv, at.zip(entry));
+        if flags.iter().any(|w| is_version(w)) {
             return Dispatch::Version;
         }
-        if argv.iter().any(|a| a == "--help" || a == "-h") {
+        if flags.iter().any(|w| is_help(w)) {
             // `<bin> <cmd> --help` is that command's block; otherwise the index.
-            let first = argv.iter().find(|a| !a.starts_with('-'));
-            return match first.and_then(|name| self.lookup(name)) {
+            return match entry {
                 Some(entry) => Dispatch::CommandHelp(entry),
                 None => Dispatch::Help,
             };
         }
-        // First non-flag token is the command; everything else (flags and later
-        // positionals) passes through to the handler.
-        match argv.iter().position(|a| !a.starts_with('-')) {
+        match at {
             None => Dispatch::Home,
             Some(idx) => {
                 let mut rest: Vec<String> = Vec::with_capacity(argv.len() - 1);

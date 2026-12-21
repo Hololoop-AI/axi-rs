@@ -85,7 +85,40 @@ impl Command {
         }
     }
 
+    /// Refuse a name this command already declares: positionals and flags
+    /// share one namespace, since `Args::get` reads both.
+    fn declare(&self, name: &str) {
+        let taken = self.positionals.iter().any(|p| p.name == name)
+            || self.flags.iter().any(|f| f.name == name);
+        if taken {
+            panic!("axi: command `{}` declares `{name}` twice", self.name);
+        }
+    }
+
     fn positional(mut self, name: &str, help: &str, arity: Arity) -> Self {
+        self.declare(name);
+        if let Some(last) = self.positionals.last() {
+            let order = match (last.arity, arity) {
+                (Arity::Rest, _) => Some(format!(
+                    "<{name}> after the rest positional <{}>",
+                    last.name
+                )),
+                (Arity::Optional, Arity::Required) => Some(format!(
+                    "optional <{}> before required <{name}>",
+                    last.name
+                )),
+                (Arity::Optional, Arity::Rest) => {
+                    Some(format!("rest <{name}> after optional <{}>", last.name))
+                }
+                _ => None,
+            };
+            if let Some(order) = order {
+                panic!(
+                    "axi: command `{}` declares {order}; a word could not tell which it is",
+                    self.name
+                );
+            }
+        }
         self.positionals.push(Positional {
             name: name.into(),
             help: help.into(),
@@ -95,6 +128,13 @@ impl Command {
     }
 
     fn with_flag(mut self, name: &str, value: &str, help: &str, kind: FlagKind) -> Self {
+        if name.is_empty() || name.starts_with('-') || name.contains('=') {
+            panic!(
+                "axi: command `{}`: `{name}` names no flag; declare it without the leading `--`",
+                self.name
+            );
+        }
+        self.declare(name);
         self.flags.push(Flag {
             name: name.into(),
             value: value.into(),
@@ -234,6 +274,31 @@ impl Command {
         self.flags.iter().find(|f| f.name == name)
     }
 
+    /// Whether this command declares `--name`, and if so whether it takes a
+    /// value (`Some(true)`) or is a switch (`Some(false)`).
+    pub(crate) fn flag_takes_value(&self, name: &str) -> Option<bool> {
+        self.find_flag(name).map(|f| f.kind != FlagKind::Switch)
+    }
+
+    /// The summary-only help of a command whose arguments are not declared.
+    pub(crate) fn summary_help(&self, bin: &str) -> String {
+        format!("{bin} {} — {}\n", self.name, self.summary)
+    }
+
+    /// What `Args::arg` says when `name` was not given, for each name it
+    /// may read; `None` for names read with `all` or `on` instead.
+    fn declared(&self) -> Vec<(String, Option<String>)> {
+        let pos = self.positionals.iter().map(|p| {
+            let missing = (p.arity != Arity::Rest).then(|| format!("missing <{}>", p.name));
+            (p.name.clone(), missing)
+        });
+        let flags = self.flags.iter().map(|f| {
+            let single = !matches!(f.kind, FlagKind::Repeated | FlagKind::Switch);
+            (f.name.clone(), single.then(|| format!("{} is required", f.label())))
+        });
+        pos.chain(flags).collect()
+    }
+
     /// An unknown flag: name it, say what is close, list what the command takes.
     fn unknown_flag(&self, given: &str) -> AxiError {
         let mut err = AxiError::validation(format!("unknown flag --{given} for {}", self.name));
@@ -256,7 +321,10 @@ impl Command {
 
     /// Parse `argv` (the words after the command name) against this spec.
     pub fn parse(&self, argv: &[String]) -> Result<Args, AxiError> {
-        let mut args = Args::default();
+        let mut args = Args {
+            declared: self.declared(),
+            ..Args::default()
+        };
         let mut words: Vec<String> = Vec::new();
         let mut it = argv.iter();
         while let Some(word) = it.next() {
@@ -272,6 +340,10 @@ impl Command {
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (body, None),
             };
+            if name.is_empty() {
+                return Err(AxiError::validation(format!("`{word}` names no flag"))
+                    .suggest(format!("To pass `{word}` as a word, put `--` before it")));
+            }
             let flag = self
                 .find_flag(name)
                 .ok_or_else(|| self.unknown_flag(name))?;
@@ -353,13 +425,15 @@ fn flag_help(f: &Flag) -> String {
     format!("{}{note}", f.help)
 }
 
-fn push_rows(out: &mut String, title: &str, rows: &[(String, String)]) {
+/// A titled block of aligned `label  help` rows; nothing when there are none.
+pub(crate) fn push_rows(out: &mut String, title: &str, rows: &[(String, impl AsRef<str>)]) {
     if rows.is_empty() {
         return;
     }
     let width = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
     out.push_str(&format!("\n{title}:\n"));
     for (label, help) in rows {
+        let help = help.as_ref();
         out.push_str(&format!("  {label:width$}  {help}\n"));
     }
 }
@@ -371,6 +445,8 @@ pub struct Args {
     rest: Option<(String, Vec<String>)>,
     flags: Vec<(String, String)>,
     switches: Vec<String>,
+    /// Each declared name and what `arg` says when it is absent.
+    declared: Vec<(String, Option<String>)>,
 }
 
 impl Args {
@@ -381,12 +457,29 @@ impl Args {
             .map(|(_, v)| v.as_str())
     }
 
-    /// A required positional or required flag. Parsing already refused a
-    /// call without it, so this panics only when `name` was never declared
-    /// as required: a programmer error, caught by the command's first test.
-    pub fn arg(&self, name: &str) -> &str {
-        self.get(name)
-            .unwrap_or_else(|| panic!("axi: `{name}` is not a required argument of this command"))
+    /// A required positional or required flag; parsing already refused a
+    /// call without one, so for those this is always `Ok`. A declared
+    /// positional or once-only flag that was not given is a VALIDATION_ERROR
+    /// (`missing <name>`); a name never declared, or one read with
+    /// [`Args::all`] or [`Args::on`], is a SERVER_ERROR. It never panics.
+    pub fn arg(&self, name: &str) -> Result<&str, AxiError> {
+        if let Some(value) = self.get(name) {
+            return Ok(value);
+        }
+        match self.declared.iter().find(|(k, _)| k == name) {
+            Some((_, Some(missing))) => Err(AxiError::validation(missing.clone())),
+            Some((_, None)) => Err(AxiError::server(format!(
+                "axi: `{name}` takes many words or none; read it with `all` or `on`"
+            ))),
+            None => Err(AxiError::server(format!(
+                "axi: `{name}` is not an argument of this command"
+            ))),
+        }
+    }
+
+    /// Record a global flag's value, read with [`Args::get`].
+    pub(crate) fn push_global(&mut self, name: &str, value: String) {
+        self.flags.push((name.into(), value));
     }
 
     /// Every value of a repeated flag, or the words of the rest positional.
