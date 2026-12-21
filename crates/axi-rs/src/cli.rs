@@ -182,7 +182,7 @@ impl App {
             .commands
             .iter()
             .flat_map(|c| std::iter::once(&c.spec.name).chain(&c.spec.aliases));
-        let mut err = AxiError::not_found(format!("unknown command: {name}"));
+        let mut err = AxiError::not_found(format!("Unknown command: {name}"));
         let mut offered: Vec<&str> = Vec::new();
         for near in closest(name, names.map(String::as_str)) {
             let canonical = self.lookup(near).map_or(near, |e| e.spec.name.as_str());
